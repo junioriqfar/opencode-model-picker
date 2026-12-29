@@ -28,12 +28,18 @@ import { attachScores, sortByScore, sortByName } from './scoring.js'
 import {
   buildModelsBlock,
   buildProviderBlock,
+  buildModelsBlockV2,
+  buildProviderBlockV2,
+  detectConfigFormat,
   pickProviderNpm,
   writeOpencodeConfig,
   readOpencodeConfig,
   providerExists,
+  providerModelCount,
 } from './opencode.js'
 import { getAuthApiKey, getAuthEntry, writeAuthApiKey, renameAuthKey } from './auth.js'
+import { getV2ApiKey, writeV2ApiKey } from './auth-v2.js'
+import { detectOpencodeVersion } from './opencode-version.js'
 import { fetchLatestRelease } from './update.js'
 import { existsSync } from 'node:fs'
 import { APP_NAME, appConfigPath, opencodeAuthPath } from './utils.js'
@@ -78,6 +84,7 @@ async function main() {
   let config = loadAppConfig()
   lang = config.settings.language
   ensureMachineEncryption()
+  let ocVersion = detectOpencodeVersion({ setting: config.settings.opencodeVersion })
 
   // ---------- First run: if no config file, prompt all settings ----------
   if (!existsSync(appConfigPath())) {
@@ -204,7 +211,19 @@ async function main() {
           {
             value: 'storage',
             label: `${t(lang, 'settingsStorage')}: ${
-              config.settings.credentialStorage === 'auth' ? t(lang, 'storageAuth') : t(lang, 'storageConfig')
+              config.settings.credentialStorage === 'auth'
+                ? ocVersion.major === 2
+                  ? t(lang, 'storageAuthV2')
+                  : t(lang, 'storageAuth')
+                : t(lang, 'storageConfig')
+            }`,
+          },
+          {
+            value: 'opencodeVersion',
+            label: `${t(lang, 'settingsOpencodeVersion')}: ${
+              config.settings.opencodeVersion === 'auto'
+                ? `${t(lang, 'versionAuto')} (${ocVersion.label})`
+                : config.settings.opencodeVersion
             }`,
           },
           {
@@ -305,9 +324,32 @@ async function main() {
         saveAppConfig(config)
         log.success(
           t(lang, 'storageUpdated', {
-            storage: picked === 'auth' ? t(lang, 'storageAuth') : t(lang, 'storageConfig'),
+            storage:
+              picked === 'auth'
+                ? ocVersion.major === 2
+                  ? t(lang, 'storageAuthV2')
+                  : t(lang, 'storageAuth')
+                : t(lang, 'storageConfig'),
           }),
         )
+      } else if (choice === 'opencodeVersion') {
+        const picked = await select({
+          message: t(lang, 'opencodeVersionPrompt'),
+          options: [
+            { value: 'auto', label: t(lang, 'versionAuto') },
+            { value: 'v1', label: t(lang, 'versionV1') },
+            { value: 'v2', label: t(lang, 'versionV2') },
+          ],
+          initialValue: config.settings.opencodeVersion,
+        })
+        if (isCancel(picked)) {
+          if (isBack(picked)) continue
+          return handleCancel(lang)
+        }
+        config.settings.opencodeVersion = picked
+        saveAppConfig(config)
+        ocVersion = detectOpencodeVersion({ setting: picked })
+        log.success(t(lang, 'versionUpdated', { version: ocVersion.label }))
       } else if (choice === 'updates') {
         config.settings.checkUpdates = !config.settings.checkUpdates
         saveAppConfig(config)
@@ -349,7 +391,7 @@ async function main() {
       return
     }
     if (startChoice === 'manage') {
-      await manageProviders(lang)
+      await manageProviders(lang, ocVersion)
       continue
     }
     if (startChoice === 'settings') {
@@ -378,7 +420,7 @@ async function main() {
       }
       provider = { ...config.providers[picked] }
     } else {
-      const added = await addNewProvider(config, lang)
+      const added = await addNewProvider(config, lang, ocVersion)
       if (added === BACK) continue
       provider = added
     }
@@ -662,26 +704,47 @@ async function main() {
 
       const isGo = isOpencodeZen(provider.baseURL)
       const useAuthStorage = config.settings.credentialStorage === 'auth'
+      const { config: ocConfig, path: ocPath } = readOpencodeConfig(lang)
+      const format = detectConfigFormat(ocConfig, ocVersion.major)
       const providerNpm = pickProviderNpm(ordered)
-      const modelsBlock = buildModelsBlock(ordered, {
-        numbering: config.settings.numbering,
-        defaultNpm: providerNpm,
-        go: isGo,
-      })
-      const providerBlock = buildProviderBlock({
-        key,
-        npm: providerNpm,
-        baseURL: provider.baseURL,
-        apiKey: useAuthStorage ? undefined : provider.apiKey,
-        models: modelsBlock,
-      })
-      const authEntry = useAuthStorage ? getAuthEntry(key, lang) : null
+      const modelsBlock =
+        format === 'v2'
+          ? buildModelsBlockV2(ordered, {
+              numbering: config.settings.numbering,
+              defaultNpm: providerNpm,
+              go: isGo,
+            })
+          : buildModelsBlock(ordered, {
+              numbering: config.settings.numbering,
+              defaultNpm: providerNpm,
+              go: isGo,
+            })
+      const providerBlock =
+        format === 'v2'
+          ? buildProviderBlockV2({
+              key,
+              npm: providerNpm,
+              baseURL: provider.baseURL,
+              apiKey: useAuthStorage ? undefined : provider.apiKey,
+              models: modelsBlock,
+            })
+          : buildProviderBlock({
+              key,
+              npm: providerNpm,
+              baseURL: provider.baseURL,
+              apiKey: useAuthStorage ? undefined : provider.apiKey,
+              models: modelsBlock,
+            })
+      const authEntry = useAuthStorage && ocVersion.major === 1 ? getAuthEntry(key, lang) : null
       const authConflict = !!(authEntry && authEntry.type !== 'api')
 
-      const { path: ocPath } = readOpencodeConfig(lang)
       log.info(t(lang, 'targetConfig', { path: ocPath }))
       if (useAuthStorage) {
-        log.info(t(lang, 'authStorageTarget', { path: opencodeAuthPath() }))
+        if (ocVersion.major === 2) {
+          log.info(t(lang, 'authStorageV2Target'))
+        } else {
+          log.info(t(lang, 'authStorageTarget', { path: opencodeAuthPath() }))
+        }
       } else {
         log.info(t(lang, 'inlineStorageTarget'))
         log.warn(t(lang, 'inlinePlaintextWarn'))
@@ -700,7 +763,7 @@ async function main() {
       log.message(pc.bold(t(lang, 'previewBlock')))
       log.message(pc.dim(preview))
 
-      const alreadyExists = providerExists(key, lang)
+      const alreadyExists = providerExists(key, lang, format)
       if (alreadyExists) {
         log.warn(t(lang, 'providerExistsWarn', { key }))
       }
@@ -709,7 +772,7 @@ async function main() {
         message: alreadyExists
           ? t(lang, 'replaceConfirm', {
               key,
-              oldCount: Object.keys(readOpencodeConfig(lang).config.provider?.[key]?.models ?? {}).length,
+              oldCount: providerModelCount(key, lang, format),
               newCount: ordered.length,
             })
           : t(lang, 'saveConfirm'),
@@ -725,17 +788,30 @@ async function main() {
 
       if (save) {
         if (useAuthStorage) {
-          try {
-            const authRes = writeAuthApiKey(key, provider.apiKey, lang)
-            if (authRes.backupPath) {
-              log.info(pc.dim(t(lang, 'authBackupCreated', { path: authRes.backupPath })))
+          if (ocVersion.major === 2) {
+            const ws = spinner()
+            ws.start(t(lang, 'savingCredential'))
+            try {
+              await writeV2ApiKey(key, provider.apiKey)
+              ws.stop(t(lang, 'savedCredentialV2'))
+            } catch (err) {
+              ws.stop(t(lang, 'saveCredentialFailed'), 1)
+              log.error(err.message ?? t(lang, 'errUnknown'))
+              continue
             }
-          } catch (err) {
-            log.error(err.message ?? t(lang, 'errUnknown'))
-            continue
+          } else {
+            try {
+              const authRes = writeAuthApiKey(key, provider.apiKey, lang)
+              if (authRes.backupPath) {
+                log.info(pc.dim(t(lang, 'authBackupCreated', { path: authRes.backupPath })))
+              }
+            } catch (err) {
+              log.error(err.message ?? t(lang, 'errUnknown'))
+              continue
+            }
           }
         }
-        const { backupPath } = writeOpencodeConfig(key, providerBlock, lang)
+        const { backupPath } = writeOpencodeConfig(key, providerBlock, lang, format)
         if (backupPath) log.info(pc.dim(t(lang, 'backupCreated', { path: backupPath })))
 
         // Simpan perubahan provider key ke provider tersimpan supaya run
@@ -792,6 +868,11 @@ async function migrateLegacyConfig(lang) {
   return false
 }
 
+async function lookupAuthKey(name, lang, ocVersion) {
+  if (ocVersion.major === 2) return getV2ApiKey(name)
+  return getAuthApiKey(name, lang)
+}
+
 async function runUpdateCheck(lang, { manual = false } = {}) {
   const s = spinner()
   s.start(t(lang, 'checkingUpdates'))
@@ -828,7 +909,7 @@ async function runUpdateCheck(lang, { manual = false } = {}) {
   }
 }
 
-async function addNewProvider(config, lang) {
+async function addNewProvider(config, lang, ocVersion) {
   // ESC = kembali (keluar dari tambah provider), Ctrl+C = keluar aplikasi.
   let step = 'url'
   let baseURL = ''
@@ -868,7 +949,7 @@ async function addNewProvider(config, lang) {
         return handleCancel(lang)
       }
       name = value.trim()
-      authKey = getAuthApiKey(name, lang)
+      authKey = await lookupAuthKey(name, lang, ocVersion)
       step = authKey ? 'authImport' : 'key'
       continue
     }
@@ -920,7 +1001,7 @@ async function addNewProvider(config, lang) {
   }
 }
 
-async function manageProviders(lang) {
+async function manageProviders(lang, ocVersion) {
   let config = loadAppConfig()
   while (config.providers.length > 0) {
     const options = config.providers.map((p, i) => ({
@@ -975,7 +1056,7 @@ async function manageProviders(lang) {
       updateProvider(config, idx, { name: newName })
       saveAppConfig(config)
       log.success(t(lang, 'renamedTo', { name: newName }))
-      if (oldName !== newName && getAuthApiKey(oldName, lang)) {
+      if (ocVersion.major === 1 && oldName !== newName && getAuthApiKey(oldName, lang)) {
         const move = await confirm({
           message: t(lang, 'renameAuthConfirm', { old: oldName, new: newName }),
           initialValue: false,
@@ -1023,7 +1104,7 @@ async function manageProviders(lang) {
       log.success(t(lang, 'apiKeyUpdated'))
     } else if (action === 'importAuth') {
       const name = config.providers[idx].name
-      const imported = getAuthApiKey(name, lang)
+      const imported = await lookupAuthKey(name, lang, ocVersion)
       if (!imported) {
         log.warn(t(lang, 'authKeyNotFound', { name }))
       } else {

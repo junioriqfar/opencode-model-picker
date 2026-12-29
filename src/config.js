@@ -16,6 +16,7 @@ export const DEFAULT_SETTINGS = {
   sort: 'score',
   credentialStorage: 'auth',
   checkUpdates: true,
+  opencodeVersion: 'auto',
 }
 
 export const DEFAULT_CONFIG = {
@@ -52,6 +53,9 @@ function normalizeConfig(parsed) {
   }
   if (typeof merged.settings.checkUpdates !== 'boolean') {
     merged.settings.checkUpdates = DEFAULT_SETTINGS.checkUpdates
+  }
+  if (!['auto', 'v1', 'v2'].includes(merged.settings.opencodeVersion)) {
+    merged.settings.opencodeVersion = DEFAULT_SETTINGS.opencodeVersion
   }
   if (!Array.isArray(merged.providers)) merged.providers = []
   if (!merged.security || typeof merged.security !== 'object' || Array.isArray(merged.security)) {

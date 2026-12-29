@@ -1,5 +1,6 @@
 import { copyFileSync } from 'node:fs'
-import { opencodeConfigPath, parseJsonc, readFileSafe, writeFileAtomic } from './utils.js'
+import { dirname } from 'node:path'
+import { ensureDir, opencodeConfigPath, parseJsonc, readFileSafe, writeFileAtomic } from './utils.js'
 import { t, formatNumber } from './i18n.js'
 import { getGoModelMeta } from './go-models.js'
 
@@ -100,6 +101,66 @@ export function buildProviderBlock({ key, npm, baseURL, apiKey, models }) {
   }
 }
 
+export function v2PackageForNpm(npm) {
+  if (!npm) return npm
+  if (npm.startsWith('aisdk:') || npm.startsWith('@opencode/') || npm.startsWith('file:')) return npm
+  return `aisdk:${npm}`
+}
+
+export function buildModelsBlockV2(
+  orderedModels,
+  { numbering = '01.', defaultNpm = '@ai-sdk/openai-compatible', go = false } = {},
+) {
+  const models = {}
+  orderedModels.forEach((m, i) => {
+    const prefix = formatNumber(i, numbering)
+    let input = m.vision ? ['text', 'image'] : ['text']
+    const capabilities = { input, output: ['text'] }
+    const entry = { name: `${prefix}${m.shortName}`, capabilities }
+
+    if (go) {
+      const meta = getGoModelMeta(m.id)
+      if (Array.isArray(meta.input) && meta.input.length > 0) {
+        input = [...meta.input]
+        capabilities.input = input
+      }
+      if (meta.reasoning !== false) {
+        capabilities.reasoning = { supported: true, ...(meta.reasoningConfig ?? {}) }
+      }
+      entry.limit = {
+        context: m.contextLength ?? meta.context,
+        output: m.maxOutput ?? meta.output,
+      }
+    }
+
+    const needNpm = m.api ? npmForApi(m.api) : null
+    if (needNpm && needNpm !== defaultNpm) {
+      entry.package = v2PackageForNpm(needNpm)
+    }
+    models[m.id] = entry
+  })
+  return models
+}
+
+export function buildProviderBlockV2({ key, npm, baseURL, apiKey, models }) {
+  const settings = { baseURL }
+  if (apiKey) settings.apiKey = apiKey
+  return {
+    name: key,
+    package: v2PackageForNpm(npm),
+    settings,
+    models,
+  }
+}
+
+export function detectConfigFormat(config, major = 2) {
+  if (config && typeof config === 'object') {
+    if (config.providers && typeof config.providers === 'object') return 'v2'
+    if (config.provider && typeof config.provider === 'object') return 'v1'
+  }
+  return major >= 2 ? 'v2' : 'v1'
+}
+
 /**
  * Tentukan npm provider-level dari api yang paling banyak dipakai.
  * Mayoritas dipasang di level provider, minoritas diberi override per-model,
@@ -123,14 +184,26 @@ export function pickProviderNpm(orderedModels, fallback = '@ai-sdk/openai-compat
   return npmForApi(topApi)
 }
 
-export function providerExists(providerKey, lang = 'en') {
-  const { config } = readOpencodeConfig(lang)
-  return !!(config.provider && config.provider[providerKey])
+function providerMap(config, format) {
+  return format === 'v2' ? config.providers : config.provider
 }
 
-export function writeOpencodeConfig(providerKey, providerBlock, lang = 'en') {
+export function providerExists(providerKey, lang = 'en', format = 'v1') {
+  const { config } = readOpencodeConfig(lang)
+  const map = providerMap(config, format)
+  return !!(map && map[providerKey])
+}
+
+export function providerModelCount(providerKey, lang = 'en', format = 'v1') {
+  const { config } = readOpencodeConfig(lang)
+  const map = providerMap(config, format)
+  return Object.keys(map?.[providerKey]?.models ?? {}).length
+}
+
+export function writeOpencodeConfig(providerKey, providerBlock, lang = 'en', format = 'v1') {
   const { config, path, exists } = readOpencodeConfig(lang)
-  if (!config.provider) config.provider = {}
+  const field = format === 'v2' ? 'providers' : 'provider'
+  if (!config[field]) config[field] = {}
 
   // Backup file asli sebelum ditulis ulang (komentar/format asli tidak dipertahankan).
   const backupPath = `${path}.bak`
@@ -145,12 +218,13 @@ export function writeOpencodeConfig(providerKey, providerBlock, lang = 'en') {
   }
 
   // simpan opsi provider lain jika ada
-  const existing = config.provider[providerKey]
-  config.provider[providerKey] = {
+  const existing = config[field][providerKey]
+  config[field][providerKey] = {
     ...(existing ?? {}),
     ...providerBlock,
   }
 
+  ensureDir(dirname(path))
   const out = JSON.stringify(config, null, 2) + '\n'
   writeFileAtomic(path, out)
   return { path, backupPath: backedUp ? backupPath : null }

@@ -71,10 +71,18 @@ test('valid sort name is preserved', () => {
 test('defaults for credential storage and update check', () => {
   assert.equal(DEFAULT_SETTINGS.credentialStorage, 'auth')
   assert.equal(DEFAULT_SETTINGS.checkUpdates, true)
-  withTempConfig(JSON.stringify({ settings: { credentialStorage: 'bogus', checkUpdates: 'yes' } }), () => {
-    const settings = loadAppConfig().settings
-    assert.equal(settings.credentialStorage, 'auth')
-    assert.equal(settings.checkUpdates, true)
+  assert.equal(DEFAULT_SETTINGS.opencodeVersion, 'auto')
+  withTempConfig(
+    JSON.stringify({ settings: { credentialStorage: 'bogus', checkUpdates: 'yes', opencodeVersion: 'v3' } }),
+    () => {
+      const settings = loadAppConfig().settings
+      assert.equal(settings.credentialStorage, 'auth')
+      assert.equal(settings.checkUpdates, true)
+      assert.equal(settings.opencodeVersion, 'auto')
+    },
+  )
+  withTempConfig(JSON.stringify({ settings: { opencodeVersion: 'v2' } }), () => {
+    assert.equal(loadAppConfig().settings.opencodeVersion, 'v2')
   })
 })
 
